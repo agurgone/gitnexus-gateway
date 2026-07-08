@@ -680,22 +680,31 @@ async def plan(req: PlanRequest) -> PlanResponse:
             context_result = await mcp.call_tool("context", context_payload)
             context_data = _coerce_result(context_result)
 
-        impact_result = await mcp.call_tool(
-            "impact",
-            {
-                "target": req.symbol or req.query or req.goal,
-                "direction": "upstream",
-                "repo": resolved_repo,
-                "summaryOnly": True,
-                "limit": 20,
-                "offset": 0,
-                "includeTests": False,
-                "minConfidence": 0.0,
-                "maxDepth": 3,
-                "crossDepth": 1,
-            },
-        )
-        impact_data = _coerce_result(impact_result)
+        impact_target = req.symbol or req.uid or req.file_path
+        if impact_target:
+            impact_result = await mcp.call_tool(
+                "impact",
+                {
+                    "target": impact_target,
+                    "direction": "upstream",
+                    "repo": resolved_repo,
+                    "summaryOnly": True,
+                    "limit": 20,
+                    "offset": 0,
+                    "includeTests": False,
+                    "minConfidence": 0.0,
+                    "maxDepth": 3,
+                    "crossDepth": 1,
+                },
+            )
+            impact_data = _coerce_result(impact_result)
+
+        plan_steps = _build_plan_steps(req.goal, search_data, context_data, impact_data)
+        if not impact_data:
+            plan_steps.insert(
+                0,
+                "No precise symbol target was provided, so impact analysis was skipped. Add a symbol name, UID, or file path for a deeper blast-radius review.",
+            )
 
         return PlanResponse(
             ok=True,
@@ -705,7 +714,7 @@ async def plan(req: PlanRequest) -> PlanResponse:
             search=search_data,
             context=context_data,
             impact=impact_data,
-            plan=_build_plan_steps(req.goal, search_data, context_data, impact_data),
+            plan=plan_steps,
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
