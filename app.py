@@ -12,6 +12,9 @@ from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+# Console command
+# uvicorn app:app --reload --port 8000;  
+
 MCP_URL = os.getenv("GITNEXUS_MCP_URL", "http://[::1]:4747/api/mcp")
 
 app = FastAPI(
