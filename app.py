@@ -131,28 +131,41 @@ class MCPClient:
     @staticmethod
     def _parse_sse_response(text: str) -> Any:
         data_lines: list[str] = []
+    
         for line in text.splitlines():
-            if line.startswith("data: "):
-                data_lines.append(line[len("data: ") :])
-
-        if not data_lines:
+            stripped = line.lstrip()
+            if stripped.startswith("data:"):
+                data_lines.append(stripped[len("data:"):].lstrip())
+    
+        candidate = "\n".join(data_lines).strip() if data_lines else text.strip()
+    
+        if not candidate:
             return {"raw": text}
-
-        data = "\n".join(data_lines)
-        obj = json.loads(data)
-
+    
+        try:
+            obj = json.loads(candidate)
+        except Exception:
+            try:
+                obj = MCPClient._load_leading_json(candidate)
+            except Exception:
+                return {"raw": text}
+    
         result = obj.get("result", {})
+    
         if isinstance(result, dict):
             content = result.get("content", [])
+    
             for item in content:
                 if isinstance(item, dict) and item.get("type") == "text":
-                    text_value = (item.get("text", "") or "").strip()
+                    txt = (item.get("text", "") or "").strip()
+    
                     try:
-                        return MCPClient._load_leading_json(text_value)
+                        return MCPClient._load_leading_json(txt)
                     except Exception:
-                        return {"text": text_value}
-
+                        return {"text": txt}
+    
         return obj
+
 
     @staticmethod
     def _extract_repositories(payload: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -346,6 +359,72 @@ def _coerce_result(value: Any) -> dict[str, Any]:
         return {"items": value}
     return {"text": value}
 
+def _as_http_exception(exc: Exception) -> HTTPException:
+    if isinstance(exc, HTTPException):
+        return exc
+    return HTTPException(status_code=500, detail=str(exc))
+
+
+def _extract_symbol_hint(payload: Any) -> dict[str, Any]:
+    """
+    Best-effort extraction of a symbol returned by GitNexus search.
+
+    We intentionally keep this tolerant because different GitNexus
+    versions return slightly different payload shapes.
+    """
+    best: dict[str, Any] = {}
+    seen: set[int] = set()
+
+    def walk(node: Any) -> None:
+        nonlocal best
+
+        if best:
+            return
+
+        if isinstance(node, dict):
+            oid = id(node)
+            if oid in seen:
+                return
+            seen.add(oid)
+
+            uid = node.get("uid")
+            if isinstance(uid, str) and uid:
+                hint = {"uid": uid}
+
+                for key in ("name", "file_path", "kind"):
+                    value = node.get(key)
+                    if isinstance(value, str) and value:
+                        hint[key] = value
+
+                best = hint
+                return
+
+            file_path = node.get("file_path")
+            if isinstance(file_path, str) and file_path:
+                hint = {"file_path": file_path}
+
+                name = node.get("name")
+                kind = node.get("kind")
+
+                if isinstance(name, str):
+                    hint["name"] = name
+                if isinstance(kind, str):
+                    hint["kind"] = kind
+
+                best = hint
+                return
+
+            for value in node.values():
+                if isinstance(value, (dict, list)):
+                    walk(value)
+
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(payload)
+    return best
+
 
 async def _resolve_repo_if_provided(repo: Optional[str]) -> Optional[str]:
     if repo is None:
@@ -353,10 +432,13 @@ async def _resolve_repo_if_provided(repo: Optional[str]) -> Optional[str]:
     return await resolve_repo_identifier(repo)
 
 
-async def resolve_repo_identifier(repo: str) -> str:
-    repo_info = await mcp.list_repos()
-    repositories, _ = MCPClient._extract_repositories(repo_info)
-
+async def resolve_repo_identifier(
+    repo: str,
+    repositories: Optional[list[dict[str, Any]]] = None,
+) -> str:
+    if repositories is None:
+        repo_info = await mcp.list_repos()
+        repositories, _ = MCPClient._extract_repositories(repo_info)
     if not repositories:
         raise HTTPException(status_code=404, detail="No repositories are indexed yet.")
 
@@ -414,7 +496,7 @@ async def status() -> StatusResponse:
         await mcp.ensure_initialized()
         return StatusResponse(ok=True, mcp="ready", session_id=mcp.session_id or "")
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _as_http_exception(e)
 
 
 @app.get("/repos", response_model=ReposResponse, operation_id="listRepositories", summary="List indexed repositories available to GitNexus.")
@@ -428,7 +510,7 @@ async def repos() -> ReposResponse:
             pagination=pagination,
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _as_http_exception(e)
 
 
 @app.post("/query", response_model=QueryResponse, operation_id="queryRepository", summary="Search the GitNexus knowledge graph.")
@@ -456,7 +538,7 @@ async def query(req: QueryRequest) -> QueryResponse:
             result=_coerce_result(result),
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _as_http_exception(e)
 
 
 @app.post("/context", response_model=ContextResponse, operation_id="getSymbolContext", summary="Retrieve detailed context for a code symbol.")
@@ -488,7 +570,7 @@ async def context(req: ContextRequest) -> ContextResponse:
             result=_coerce_result(result),
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _as_http_exception(e)
 
 
 @app.post("/impact", response_model=ImpactResponse, operation_id="analyzeImpact", summary="Analyze the blast radius of changing a code symbol.")
@@ -531,7 +613,7 @@ async def impact(req: ImpactRequest) -> ImpactResponse:
             result=_coerce_result(result),
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _as_http_exception(e)
 
 
 @app.post("/detect_changes", response_model=DetectChangesResponse, operation_id="detectChanges", summary="Analyze uncommitted git changes and find affected execution flows.")
@@ -555,7 +637,7 @@ async def detect_changes(req: DetectChangesRequest) -> DetectChangesResponse:
             result=_coerce_result(result),
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _as_http_exception(e)
 
 
 @app.get("/route_map", response_model=ToolResultResponse, operation_id="getRouteMap", summary="Show API route mappings.")
@@ -570,7 +652,7 @@ async def route_map(route: Optional[str] = None, repo: Optional[str] = None) -> 
         result = await mcp.call_tool("route_map", payload)
         return ToolResultResponse(ok=True, result=_coerce_result(result))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _as_http_exception(e)
 
 
 @app.get("/tool_map", response_model=ToolResultResponse, operation_id="getToolMap", summary="Show MCP/RPC tool definitions.")
@@ -585,7 +667,7 @@ async def tool_map(tool: Optional[str] = None, repo: Optional[str] = None) -> To
         result = await mcp.call_tool("tool_map", payload)
         return ToolResultResponse(ok=True, result=_coerce_result(result))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _as_http_exception(e)
 
 
 @app.get("/api_impact", response_model=ToolResultResponse, operation_id="analyzeApiImpact", summary="Analyze API route consumers and response-shape mismatches.")
@@ -602,7 +684,7 @@ async def api_impact(route: Optional[str] = None, file: Optional[str] = None, re
         result = await mcp.call_tool("api_impact", payload)
         return ToolResultResponse(ok=True, result=_coerce_result(result))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _as_http_exception(e)
 
 
 @app.get("/shape_check", response_model=ToolResultResponse, operation_id="checkShape", summary="Check response shapes for API routes against their consumers.")
@@ -617,7 +699,7 @@ async def shape_check(route: Optional[str] = None, repo: Optional[str] = None) -
         result = await mcp.call_tool("shape_check", payload)
         return ToolResultResponse(ok=True, result=_coerce_result(result))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _as_http_exception(e)
 
 
 def _build_plan_steps(goal: str, search_data: dict[str, Any], context_data: dict[str, Any], impact_data: dict[str, Any]) -> list[str]:
@@ -644,11 +726,20 @@ async def plan(req: PlanRequest) -> PlanResponse:
     try:
         repo_info = await mcp.list_repos()
         repositories, _ = MCPClient._extract_repositories(repo_info)
-        resolved_repo = await resolve_repo_identifier(req.repo)
+        resolved_repo = await resolve_repo_identifier(req.repo, repositories)
 
         search_data: dict[str, Any] = {}
         context_data: dict[str, Any] = {}
         impact_data: dict[str, Any] = {}
+
+        explicit_symbol_hint = {
+            "name": req.symbol,
+            "uid": req.uid,
+            "file_path": req.file_path,
+            "kind": req.kind,
+        }
+        explicit_symbol_hint = {k: v for k, v in explicit_symbol_hint.items() if v}
+        search_hint: dict[str, Any] = {}
 
         if req.query:
             search_result = await mcp.call_tool(
@@ -662,44 +753,58 @@ async def plan(req: PlanRequest) -> PlanResponse:
                 },
             )
             search_data = _coerce_result(search_result)
+            if not explicit_symbol_hint:
+                search_hint = _extract_symbol_hint(search_data)
 
-        if req.symbol or req.uid or req.file_path or req.kind:
+        symbol_hint = explicit_symbol_hint or search_hint
+        if symbol_hint:
             context_payload: dict[str, Any] = {
                 "repo": resolved_repo,
                 "include_content": req.include_content,
             }
-            if req.symbol:
-                context_payload["name"] = req.symbol
-            if req.uid:
-                context_payload["uid"] = req.uid
-            if req.file_path:
-                context_payload["file_path"] = req.file_path
-            if req.kind:
-                context_payload["kind"] = req.kind
+            if symbol_hint.get("name"):
+                context_payload["name"] = symbol_hint["name"]
+            if symbol_hint.get("uid"):
+                context_payload["uid"] = symbol_hint["uid"]
+            if symbol_hint.get("file_path"):
+                context_payload["file_path"] = symbol_hint["file_path"]
+            if symbol_hint.get("kind"):
+                context_payload["kind"] = symbol_hint["kind"]
 
-            context_result = await mcp.call_tool("context", context_payload)
-            context_data = _coerce_result(context_result)
+            try:
+                context_result = await mcp.call_tool("context", context_payload)
+                context_data = _coerce_result(context_result)
+            except Exception as exc:
+                context_data = {"error": str(exc), "request": context_payload}
+                if explicit_symbol_hint:
+                    raise
 
-        impact_target = req.symbol or req.uid or req.file_path
+        impact_target = symbol_hint.get("name") or symbol_hint.get("uid") or symbol_hint.get("file_path")
         if impact_target:
-            impact_result = await mcp.call_tool(
-                "impact",
-                {
-                    "target": impact_target,
-                    "direction": "upstream",
-                    "repo": resolved_repo,
-                    "summaryOnly": True,
-                    "limit": 20,
-                    "offset": 0,
-                    "includeTests": False,
-                    "minConfidence": 0.0,
-                    "maxDepth": 3,
-                    "crossDepth": 1,
-                },
-            )
+            impact_payload: dict[str, Any] = {
+                "target": impact_target,
+                "direction": "upstream",
+                "repo": resolved_repo,
+                "summaryOnly": True,
+                "limit": 20,
+                "offset": 0,
+                "includeTests": False,
+                "minConfidence": 0.0,
+                "maxDepth": 3,
+                "crossDepth": 1,
+            }
+            if symbol_hint.get("uid"):
+                impact_payload["target_uid"] = symbol_hint["uid"]
+
+            impact_result = await mcp.call_tool("impact", impact_payload)
             impact_data = _coerce_result(impact_result)
 
         plan_steps = _build_plan_steps(req.goal, search_data, context_data, impact_data)
+        if search_hint and isinstance(context_data, dict) and context_data.get("error"):
+            plan_steps.insert(
+                0,
+                "Search found a likely symbol, but direct context lookup was rejected. Use the search-derived hint to continue the lookup.",
+            )
         if not impact_data:
             plan_steps.insert(
                 0,
@@ -717,7 +822,8 @@ async def plan(req: PlanRequest) -> PlanResponse:
             plan=plan_steps,
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _as_http_exception(e)
+
 
 
 @app.get("/openapi.json", include_in_schema=False)
